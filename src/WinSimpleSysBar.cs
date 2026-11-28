@@ -87,6 +87,16 @@ namespace WinSimpleSysBar
         public static extern IntPtr GetForegroundWindow();
 
         [DllImport("user32.dll")]
+        public static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint processId);
+
+        [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+        public static extern int GetClassName(IntPtr hWnd, StringBuilder text, int count);
+
+        /// <summary>DWMWA_CLOAKED: non-zero for shell-owned windows that are not on screen.</summary>
+        [DllImport("dwmapi.dll")]
+        public static extern int DwmGetWindowAttribute(IntPtr hWnd, int attribute, out int value, int size);
+
+        [DllImport("user32.dll")]
         public static extern bool GetCursorPos(out POINT point);
 
         [DllImport("user32.dll", SetLastError = true)]
@@ -486,7 +496,28 @@ namespace WinSimpleSysBar
             return (bottom - top) >= 8 && (right - left) >= 8;
         }
 
-        /// <summary>True when the foreground application covers its monitor.</summary>
+        /// <summary>
+        /// True when the foreground window belongs to the taskbar's own process
+        /// (the shell): tray flyouts, Start, menus, the taskbar itself.
+        /// </summary>
+        public static bool IsShellForeground()
+        {
+            IntPtr shell = Handle;
+            if (shell == IntPtr.Zero) return false;
+            IntPtr foreground = Native.GetForegroundWindow();
+            if (foreground == IntPtr.Zero || foreground == shell) return true;
+            uint shellProcess;
+            uint foregroundProcess;
+            Native.GetWindowThreadProcessId(shell, out shellProcess);
+            Native.GetWindowThreadProcessId(foreground, out foregroundProcess);
+            return foregroundProcess == shellProcess;
+        }
+
+        /// <summary>
+        /// True when a real application covers its monitor. Shell surfaces (tray
+        /// overflow flyout, Start, context menus, the IME host) are monitor-sized
+        /// too, so they must never count as "someone went fullscreen".
+        /// </summary>
         public static bool ForegroundIsFullscreen(IntPtr ownHandle)
         {
             IntPtr foreground = Native.GetForegroundWindow();
@@ -494,9 +525,32 @@ namespace WinSimpleSysBar
             StringBuilder cls = new StringBuilder(128);
             GetClassNameSafe(foreground, cls);
             string name = cls.ToString();
-            // The desktop and the shell itself are always monitor-sized.
             if (name == "Progman" || name == "WorkerW" || name == "Shell_TrayWnd"
-                || name == "MultitaskingViewFrame" || name == "ForegroundStaging") return false;
+                || name == "MultitaskingViewFrame" || name == "ForegroundStaging"
+                || name == "NotifyIconOverflowWindow" || name == "TopLevelWindowForOverflowXamlIsland"
+                || name == "Windows.UI.Core.CoreWindow" || name == "XamlExplorerHostIslandWindow"
+                || name == "TaskListThumbnailWnd" || name == "MSCTFIME UI" || name == "IME")
+            {
+                return false;
+            }
+
+            // Everything the shell owns (flyouts, Start, menus) belongs to the
+            // taskbar's own process; a fullscreen application never does.
+            IntPtr shell = Handle;
+            if (shell != IntPtr.Zero)
+            {
+                uint shellProcess;
+                uint foregroundProcess;
+                Native.GetWindowThreadProcessId(shell, out shellProcess);
+                Native.GetWindowThreadProcessId(foreground, out foregroundProcess);
+                if (foregroundProcess == shellProcess) return false;
+            }
+
+            // Cloaked windows are composed away by DWM even though they report as
+            // visible; the text-input host is a permanent example.
+            int cloaked;
+            if (Native.DwmGetWindowAttribute(foreground, 14, out cloaked, sizeof(int)) == 0 && cloaked != 0) return false;
+
             Native.RECT rect;
             if (!Native.GetWindowRect(foreground, out rect)) return false;
             Rectangle bounds = Screen.FromHandle(foreground).Bounds;
@@ -576,8 +630,13 @@ namespace WinSimpleSysBar
         private int fontPixels;
         private float lineHeightPx;
         private bool hovered;
+        /// <summary>How long the pointer must rest on the strip before the bubble shows.</summary>
+        private const int HoverDwellMs = 320;
+        private int hoverArmedAt;
         /// <summary>Diagnostic only: `--hover` pins the bubble open for screenshots.</summary>
         private readonly bool forceHover;
+        /// <summary>Right anchor last accepted; frozen while the shell owns focus.</summary>
+        private int stableBarrier;
         private Rectangle hitBox;
         private Color frameFill;
         private Color frameBorder;
@@ -687,10 +746,36 @@ namespace WinSimpleSysBar
         {
             Native.RECT taskbar;
             int boundaryLeft;
-            int barrier = Taskbar.RightBoundary(out taskbar, out boundaryLeft);
+            int rawBarrier = Taskbar.RightBoundary(out taskbar, out boundaryLeft);
 
-            if (barrier == 0 || !Taskbar.IsTaskbarShown(taskbar) || !Wanted || Taskbar.ForegroundIsFullscreen(ownHandle))
+            // Opening the tray flyout re-lays out the notification area: its left
+            // edge jumps by one icon slot and the strip would visibly hop. While
+            // the shell owns the foreground, only follow a move that would otherwise
+            // overlap the tray; a gap can wait until a normal window has focus.
+            bool shellForeground = Taskbar.IsShellForeground();
+            if (stableBarrier == 0)
             {
+                stableBarrier = rawBarrier;
+            }
+            else if (!shellForeground || rawBarrier <= stableBarrier)
+            {
+                stableBarrier = rawBarrier;
+            }
+            int barrier = stableBarrier;
+
+            bool noBarrier = barrier == 0;
+            bool taskbarHidden = !Taskbar.IsTaskbarShown(taskbar);
+            bool fullscreen = Taskbar.ForegroundIsFullscreen(ownHandle);
+            if (Log.Enabled)
+            {
+                Log.Trace(string.Concat("tick raw=", rawBarrier, " anchor=", barrier, " shellFg=", shellForeground,
+                    " shown=", !taskbarHidden, " wanted=", Wanted, " full=", fullscreen, " vis=", Visible,
+                    " fg=", Log.ForegroundClass()));
+            }
+            if (noBarrier || taskbarHidden || !Wanted || fullscreen)
+            {
+                Log.Trace(string.Concat("hide barrier=", barrier, " shown=", !taskbarHidden,
+                    " wanted=", Wanted, " fullscreen=", fullscreen, " fg=", Log.ForegroundClass()));
                 Hide();
                 lastSignature = null;
                 return;
@@ -782,7 +867,11 @@ namespace WinSimpleSysBar
             }
         }
 
-        /// <summary>Poll the pointer against the strip; hovering reveals memory.</summary>
+        /// <summary>
+        /// Poll the pointer against the strip; resting on it reveals the bubble.
+        /// The dwell delay is what keeps a pointer that merely travels to the tray
+        /// from popping the bubble open and shut again.
+        /// </summary>
         private void CheckHover()
         {
             if (forceHover)
@@ -796,6 +885,7 @@ namespace WinSimpleSysBar
             }
             if (!Visible || hitBox.Width <= 0)
             {
+                hoverArmedAt = 0;
                 if (hovered)
                 {
                     hovered = false;
@@ -806,8 +896,25 @@ namespace WinSimpleSysBar
             Native.POINT point;
             if (!Native.GetCursorPos(out point)) return;
             bool inside = hitBox.Contains(point.X, point.Y);
-            if (inside == hovered) return;
-            hovered = inside;
+            if (!inside)
+            {
+                hoverArmedAt = 0;
+                if (hovered)
+                {
+                    hovered = false;
+                    Refresh(true);
+                }
+                return;
+            }
+            if (hovered) return;
+            int now = Environment.TickCount;
+            if (hoverArmedAt == 0)
+            {
+                hoverArmedAt = now;
+                return;
+            }
+            if (unchecked(now - hoverArmedAt) < HoverDwellMs) return;
+            hovered = true;
             Refresh(true);
         }
 
@@ -877,7 +984,9 @@ namespace WinSimpleSysBar
                 boxHeight = BoxHeight(rows.Count);
                 int bubbleHeight = BoxHeight(1);
                 int gap = 6;
-                boxOffsetY = hovered ? bubbleHeight + gap : 0;
+                // Always reserve the bubble band: showing or hiding the bubble then
+                // changes pixels only, never the window size, so nothing can flash.
+                boxOffsetY = bubbleHeight + gap;
                 totalHeight = boxHeight + boxOffsetY;
 
                 Bitmap bitmap = new Bitmap(width, totalHeight, System.Drawing.Imaging.PixelFormat.Format32bppArgb);
@@ -1273,6 +1382,45 @@ namespace WinSimpleSysBar
         }
     }
 
+    /// <summary>Diagnostic trace; enabled by `--trace [path]` on the command line.</summary>
+    internal static class Log
+    {
+        private static string path;
+
+        public static bool Enabled { get { return path != null; } }
+
+        public static void Enable(string target)
+        {
+            path = target;
+            try
+            {
+                File.WriteAllText(path, "# trace " + DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss") + Environment.NewLine);
+            }
+            catch { }
+        }
+
+        public static void Trace(string message)
+        {
+            if (path == null) return;
+            try
+            {
+                File.AppendAllText(path, DateTime.Now.ToString("HH:mm:ss.fff") + " " + message + Environment.NewLine);
+            }
+            catch { }
+        }
+
+        public static string ForegroundClass()
+        {
+            IntPtr foreground = Native.GetForegroundWindow();
+            if (foreground == IntPtr.Zero) return "(none)";
+            StringBuilder cls = new StringBuilder(128);
+            try { Native.GetClassName(foreground, cls, cls.Capacity); } catch { return "(?)"; }
+            uint pid;
+            Native.GetWindowThreadProcessId(foreground, out pid);
+            return cls + "#" + pid;
+        }
+    }
+
     internal static class Program
     {
         [STAThread]
@@ -1283,6 +1431,10 @@ namespace WinSimpleSysBar
             {
                 RunProbe(args[1]);
                 return;
+            }
+            if (args.Length >= 1 && args[0] == "--trace")
+            {
+                Log.Enable(args.Length >= 2 ? args[1] : Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "trace.log"));
             }
 
             bool created;
