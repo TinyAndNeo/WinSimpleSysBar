@@ -10,7 +10,7 @@ using System.Text;
 using System.Windows.Forms;
 using Microsoft.Win32;
 
-namespace TaskbarHw
+namespace WinSimpleSysBar
 {
     // ---------------------------------------------------------------- native
     internal static class Native
@@ -515,7 +515,7 @@ namespace TaskbarHw
         {
             get
             {
-                return Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "TaskbarHw");
+                return Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "WinSimpleSysBar");
             }
         }
 
@@ -1076,7 +1076,7 @@ namespace TaskbarHw
     internal sealed class TrayContext : ApplicationContext
     {
         private const string RunKeyPath = @"Software\Microsoft\Windows\CurrentVersion\Run";
-        private const string RunValueName = "TaskbarHw";
+        private const string RunValueName = "WinSimpleSysBar";
 
         private readonly NotifyIcon tray;
         private readonly Timer timer;
@@ -1286,7 +1286,7 @@ namespace TaskbarHw
             }
 
             bool created;
-            using (System.Threading.Mutex mutex = new System.Threading.Mutex(true, "TaskbarHw.SingleInstance", out created))
+            using (System.Threading.Mutex mutex = new System.Threading.Mutex(true, "WinSimpleSysBar.SingleInstance", out created))
             {
                 if (!created) return;
                 Application.EnableVisualStyles();

@@ -1,4 +1,4 @@
-# TaskbarHw · 任务栏硬件监控
+# WinSimpleSysBar · 任务栏硬件监控
 
 中文 | [English](README.en.md)
 
@@ -73,7 +73,7 @@ Mem:26%   GPU Fan:0%   GPU Power:16W
 
 ### 直接运行
 
-从 Releases 页面或仓库里的 `dist/TaskbarHw.exe` 下载后双击即可，任务栏上立刻出现读数，托盘出现一个仪表盘图标。
+从 Releases 页面或仓库里的 `dist/WinSimpleSysBar.exe` 下载后双击即可，任务栏上立刻出现读数，托盘出现一个仪表盘图标。
 
 ### 安装到本机（推荐）
 
@@ -83,7 +83,7 @@ Mem:26%   GPU Fan:0%   GPU Power:16W
 powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\install.ps1
 ```
 
-脚本做四件事：结束正在运行的实例 → 复制到 `%LOCALAPPDATA%\TaskbarHw\` → 写 `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` → 启动新实例。
+脚本做四件事：结束正在运行的实例 → 复制到 `%LOCALAPPDATA%\WinSimpleSysBar\` → 写 `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` → 启动新实例。
 
 ### 托盘菜单
 
@@ -94,16 +94,16 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\install.ps1
 - **开机自启**：写 / 删注册表启动项
 - **退出**
 
-设置保存在 `%APPDATA%\TaskbarHw\settings.txt`（`intervalMs`、`visible`）。
+设置保存在 `%APPDATA%\WinSimpleSysBar\settings.txt`（`intervalMs`、`visible`）。
 
 ### 卸载
 
 托盘菜单退出，然后删掉：
 
 ```
-%LOCALAPPDATA%\TaskbarHw\
-%APPDATA%\TaskbarHw\
-HKCU\Software\Microsoft\Windows\CurrentVersion\Run\TaskbarHw
+%LOCALAPPDATA%\WinSimpleSysBar\
+%APPDATA%\WinSimpleSysBar\
+HKCU\Software\Microsoft\Windows\CurrentVersion\Run\WinSimpleSysBar
 ```
 
 ## 从源码构建
@@ -112,7 +112,7 @@ HKCU\Software\Microsoft\Windows\CurrentVersion\Run\TaskbarHw
 
 ```powershell
 powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\build.ps1
-# -> dist\TaskbarHw.exe
+# -> dist\WinSimpleSysBar.exe
 ```
 
 可选：重新生成图标（`assets\app.ico`，7 个尺寸，仪表盘造型）
@@ -124,14 +124,14 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\make-icon.ps1
 ## 目录结构
 
 ```
-src/TaskbarHw.cs        全部实现：WinForms + P/Invoke（PDH、NVML、分层窗口、任务栏定位）
+src/WinSimpleSysBar.cs        全部实现：WinForms + P/Invoke（PDH、NVML、分层窗口、任务栏定位）
 src/AssemblyInfo.cs     exe 版本信息
 scripts/build.ps1       编译（csc）
 scripts/install.ps1     安装 + 开机自启
 scripts/make-icon.ps1   生成 assets/app.ico
 scripts/capture.ps1     抓任务栏截图，用于自查效果
 assets/app.ico          exe 图标
-dist/TaskbarHw.exe      已编译的二进制
+dist/WinSimpleSysBar.exe      已编译的二进制
 docs/screenshot.png     README 用的效果图
 ```
 

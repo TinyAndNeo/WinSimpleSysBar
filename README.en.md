@@ -1,4 +1,4 @@
-# TaskbarHw
+# WinSimpleSysBar
 
 [中文](README.md) | English
 
@@ -72,14 +72,14 @@ Mem:26%   GPU Fan:0%   GPU Power:16W
 
 ## Use
 
-Run `dist/TaskbarHw.exe`. To install into `%LOCALAPPDATA%` and register autostart:
+Run `dist/WinSimpleSysBar.exe`. To install into `%LOCALAPPDATA%` and register autostart:
 
 ```powershell
 powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\install.ps1
 ```
 
 Tray menu: show/hide the strip, refresh interval (1/2/5 s), autostart, exit.
-Settings live in `%APPDATA%\TaskbarHw\settings.txt`.
+Settings live in `%APPDATA%\WinSimpleSysBar\settings.txt`.
 
 ## Build
 
@@ -87,20 +87,20 @@ Only the compiler that ships with Windows is required:
 
 ```powershell
 powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\build.ps1
-# -> dist\TaskbarHw.exe
+# -> dist\WinSimpleSysBar.exe
 ```
 
 ## Layout
 
 ```
-src/TaskbarHw.cs        everything: WinForms + P/Invoke (PDH, NVML, layered window, taskbar geometry)
+src/WinSimpleSysBar.cs        everything: WinForms + P/Invoke (PDH, NVML, layered window, taskbar geometry)
 src/AssemblyInfo.cs     exe version metadata
 scripts/build.ps1       compile with csc
 scripts/install.ps1     install + autostart
 scripts/make-icon.ps1   regenerate assets/app.ico
 scripts/capture.ps1     taskbar screenshot helper used for visual checks
 assets/app.ico          exe icon
-dist/TaskbarHw.exe      prebuilt binary
+dist/WinSimpleSysBar.exe      prebuilt binary
 docs/screenshot.png     README image
 ```
 
