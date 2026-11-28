@@ -1,0 +1,41 @@
+name: build
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build with the bundled csc
+        shell: pwsh
+        run: ./scripts/build.ps1
+
+      - name: Show version metadata
+        shell: pwsh
+        run: |
+          $exe = Get-Item dist/TaskbarHw.exe
+          "size: $($exe.Length) bytes"
+          $exe.VersionInfo | Select-Object FileDescription, ProductName, FileVersion | Format-List
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: TaskbarHw
+          path: dist/TaskbarHw.exe
+          if-no-files-found: error
+
+      - name: Attach the exe to the release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: dist/TaskbarHw.exe
+          generate_release_notes: true
