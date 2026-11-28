@@ -1,0 +1,14 @@
+# Compiler output (the committed binary lives in dist/)
+build/
+*.pdb
+*.mdb
+
+# Visual Studio / Rider
+.vs/
+.idea/
+*.suo
+*.user
+
+# Local scratch
+*.log
+*.tmp
