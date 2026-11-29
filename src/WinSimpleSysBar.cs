@@ -102,6 +102,25 @@ namespace WinSimpleSysBar
         [DllImport("user32.dll", SetLastError = true)]
         public static extern bool SetWindowPos(IntPtr hWnd, IntPtr insertAfter, int x, int y, int cx, int cy, uint flags);
 
+        public const uint GW_HWNDPREV = 3;
+        public const uint EVENT_OBJECT_REORDER = 0x8004;
+        public const uint EVENT_SYSTEM_FOREGROUND = 0x0003;
+        public const uint WINEVENT_OUTOFCONTEXT = 0x0000;
+        public const uint WINEVENT_SKIPOWNPROCESS = 0x0002;
+
+        public delegate void WinEventDelegate(IntPtr hook, uint eventType, IntPtr hWnd,
+            int idObject, int idChild, uint eventThread, uint eventTime);
+
+        [DllImport("user32.dll")]
+        public static extern IntPtr GetWindow(IntPtr hWnd, uint cmd);
+
+        [DllImport("user32.dll", SetLastError = true)]
+        public static extern IntPtr SetWinEventHook(uint eventMin, uint eventMax, IntPtr module,
+            WinEventDelegate callback, uint processId, uint threadId, uint flags);
+
+        [DllImport("user32.dll", SetLastError = true)]
+        public static extern bool UnhookWinEvent(IntPtr hook);
+
         [DllImport("user32.dll", SetLastError = true)]
         public static extern bool UpdateLayeredWindow(IntPtr hWnd, IntPtr dstDC, ref POINT dstPos, ref SIZE size,
             IntPtr srcDC, ref POINT srcPos, int colorKey, ref BLENDFUNCTION blend, uint flags);
@@ -497,6 +516,26 @@ namespace WinSimpleSysBar
         }
 
         /// <summary>
+        /// True when the taskbar sits above the given window in the z-order.
+        /// Explorer raises it to the top of the topmost band while the tray flyout
+        /// opens or closes, which would leave this window covered by the opaque
+        /// taskbar until something happens to repaint it.
+        /// </summary>
+        public static bool IsShellAbove(IntPtr hwnd)
+        {
+            IntPtr shell = Handle;
+            if (shell == IntPtr.Zero || hwnd == IntPtr.Zero) return false;
+            IntPtr current = hwnd;
+            for (int i = 0; i < 80; i++)
+            {
+                current = Native.GetWindow(current, Native.GW_HWNDPREV);
+                if (current == IntPtr.Zero) return false;
+                if (current == shell) return true;
+            }
+            return false;
+        }
+
+        /// <summary>
         /// True when the foreground window belongs to the taskbar's own process
         /// (the shell): tray flyouts, Start, menus, the taskbar itself.
         /// </summary>
@@ -642,6 +681,10 @@ namespace WinSimpleSysBar
         private Color frameBorder;
         private Color bubbleFill;
         private Color bubbleBorder;
+        /// <summary>Z-order watchdog: re-raise the strip whenever the shell climbs above it.</summary>
+        private Native.WinEventDelegate winEventCallback;
+        private IntPtr winEventHook;
+        private int lastRaiseAt;
 
         public bool Wanted = true;
 
@@ -666,6 +709,30 @@ namespace WinSimpleSysBar
             hoverTimer.Interval = 150;
             hoverTimer.Tick += delegate { CheckHover(); };
             hoverTimer.Start();
+
+            // Explorer re-raises the taskbar while the tray flyout animates; react
+            // to the z-order change itself instead of waiting for the next repaint.
+            winEventCallback = delegate(IntPtr hook, uint eventType, IntPtr hWnd,
+                int idObject, int idChild, uint eventThread, uint eventTime)
+            {
+                if (eventType == Native.EVENT_OBJECT_REORDER) KeepOnTopIfCovered();
+            };
+            winEventHook = Native.SetWinEventHook(Native.EVENT_OBJECT_REORDER, Native.EVENT_OBJECT_REORDER,
+                IntPtr.Zero, winEventCallback, 0, 0,
+                Native.WINEVENT_OUTOFCONTEXT | Native.WINEVENT_SKIPOWNPROCESS);
+        }
+
+        /// <summary>Re-assert topmost when the taskbar has climbed above the strip.</summary>
+        private void KeepOnTopIfCovered()
+        {
+            if (!Visible || ownHandle == IntPtr.Zero) return;
+            if (!Taskbar.IsShellAbove(ownHandle)) return;
+            int now = Environment.TickCount;
+            if (unchecked(now - lastRaiseAt) < 16) return;
+            lastRaiseAt = now;
+            Native.SetWindowPos(ownHandle, Native.HWND_TOPMOST, 0, 0, 0, 0,
+                Native.SWP_NOMOVE | Native.SWP_NOSIZE | Native.SWP_NOACTIVATE);
+            Log.Trace("re-raise: taskbar was above the strip");
         }
 
         protected override bool ShowWithoutActivation
@@ -874,6 +941,7 @@ namespace WinSimpleSysBar
         /// </summary>
         private void CheckHover()
         {
+            KeepOnTopIfCovered();
             if (forceHover)
             {
                 if (!hovered)
@@ -1169,6 +1237,12 @@ namespace WinSimpleSysBar
         {
             if (disposing)
             {
+                if (winEventHook != IntPtr.Zero)
+                {
+                    Native.UnhookWinEvent(winEventHook);
+                    winEventHook = IntPtr.Zero;
+                }
+                winEventCallback = null;
                 if (hoverTimer != null)
                 {
                     hoverTimer.Stop();
