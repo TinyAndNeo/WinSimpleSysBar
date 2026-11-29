@@ -12,3 +12,7 @@ build/
 # Local scratch
 *.log
 *.tmp
+
+# Local release packaging (built from dist/ when cutting a release)
+dist/*.zip
+dist/SHA256SUMS.txt
