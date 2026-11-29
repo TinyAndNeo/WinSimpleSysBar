@@ -78,7 +78,7 @@ Run `dist/WinSimpleSysBar.exe`. To install into `%LOCALAPPDATA%` and register au
 powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\install.ps1
 ```
 
-Tray menu: show/hide the strip, refresh interval (1/2/5 s), autostart, exit.
+Tray menu: show/hide the strip, refresh interval (2/5/10 s, default 5 s), autostart, exit.
 Settings live in `%APPDATA%\WinSimpleSysBar\settings.txt`.
 
 ## Build

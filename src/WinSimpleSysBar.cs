@@ -84,6 +84,9 @@ namespace WinSimpleSysBar
         public static extern bool IsWindowVisible(IntPtr hWnd);
 
         [DllImport("user32.dll")]
+        public static extern bool IsWindow(IntPtr hWnd);
+
+        [DllImport("user32.dll")]
         public static extern IntPtr GetForegroundWindow();
 
         [DllImport("user32.dll")]
@@ -155,6 +158,10 @@ namespace WinSimpleSysBar
 
         [DllImport("kernel32.dll")]
         public static extern bool GetSystemTimes(out long idle, out long kernel, out long user);
+
+        /// <summary>Trim the working set; the runtime keeps far more resident than this app touches.</summary>
+        [DllImport("psapi.dll")]
+        public static extern bool EmptyWorkingSet(IntPtr process);
 
         [StructLayout(LayoutKind.Sequential)]
         public struct MEMORYSTATUSEX
@@ -432,9 +439,31 @@ namespace WinSimpleSysBar
             "TrayNotifyWnd", "TrayButton", "Start", "ReBarWindow32", "ToolbarWindow32",
         };
 
+        /// <summary>Cached across the 150 ms hover poll: FindWindow is a window walk, not a lookup.</summary>
+        private static IntPtr shellHandle;
+        private static uint shellProcessId;
+
         public static IntPtr Handle
         {
-            get { return Native.FindWindow("Shell_TrayWnd", null); }
+            get
+            {
+                if (shellHandle != IntPtr.Zero && Native.IsWindow(shellHandle)) return shellHandle;
+                shellProcessId = 0;
+                shellHandle = Native.FindWindow("Shell_TrayWnd", null);
+                return shellHandle;
+            }
+        }
+
+        /// <summary>The explorer.exe process that owns the taskbar, resolved once per shell window.</summary>
+        private static uint ShellProcessId()
+        {
+            IntPtr shell = Handle;
+            if (shell == IntPtr.Zero) return 0;
+            if (shellProcessId != 0) return shellProcessId;
+            uint pid;
+            Native.GetWindowThreadProcessId(shell, out pid);
+            shellProcessId = pid;
+            return pid;
         }
 
         public static Native.RECT RectOf(IntPtr hWnd)
@@ -545,11 +574,9 @@ namespace WinSimpleSysBar
             if (shell == IntPtr.Zero) return false;
             IntPtr foreground = Native.GetForegroundWindow();
             if (foreground == IntPtr.Zero || foreground == shell) return true;
-            uint shellProcess;
             uint foregroundProcess;
-            Native.GetWindowThreadProcessId(shell, out shellProcess);
             Native.GetWindowThreadProcessId(foreground, out foregroundProcess);
-            return foregroundProcess == shellProcess;
+            return foregroundProcess == ShellProcessId();
         }
 
         /// <summary>
@@ -575,14 +602,11 @@ namespace WinSimpleSysBar
 
             // Everything the shell owns (flyouts, Start, menus) belongs to the
             // taskbar's own process; a fullscreen application never does.
-            IntPtr shell = Handle;
-            if (shell != IntPtr.Zero)
+            if (ShellProcessId() != 0)
             {
-                uint shellProcess;
                 uint foregroundProcess;
-                Native.GetWindowThreadProcessId(shell, out shellProcess);
                 Native.GetWindowThreadProcessId(foreground, out foregroundProcess);
-                if (foregroundProcess == shellProcess) return false;
+                if (foregroundProcess == ShellProcessId()) return false;
             }
 
             // Cloaked windows are composed away by DWM even though they report as
@@ -667,11 +691,18 @@ namespace WinSimpleSysBar
         private Font font;
         private Font smallFont;
         private int fontPixels;
+        /// <summary>Measured run widths, keyed by font role + text; cleared when the font changes.</summary>
+        private readonly Dictionary<string, float> widthCache = new Dictionary<string, float>(StringComparer.Ordinal);
         private float lineHeightPx;
         private bool hovered;
         /// <summary>How long the pointer must rest on the strip before the bubble shows.</summary>
         private const int HoverDwellMs = 320;
         private int hoverArmedAt;
+        /// <summary>Poll cadence: fast only while the pointer is near the strip or the shell owns focus.</summary>
+        private const int PollFastMs = 120;
+        private const int PollSlowMs = 400;
+        /// <summary>Top edge of the taskbar, so the poller can tell "near" from "far"; 0 when unknown.</summary>
+        private int stripTop;
         /// <summary>Diagnostic only: `--hover` pins the bubble open for screenshots.</summary>
         private readonly bool forceHover;
         /// <summary>Right anchor last accepted; frozen while the shell owns focus.</summary>
@@ -681,10 +712,25 @@ namespace WinSimpleSysBar
         private Color frameBorder;
         private Color bubbleFill;
         private Color bubbleBorder;
+        /// <summary>Taskbar theme, cached until a settings broadcast or the slow recheck.</summary>
+        private bool cachedLightTheme;
+        private bool themeDirty = true;
+        private int themeRecheckTick;
         /// <summary>Z-order watchdog: re-raise the strip whenever the shell climbs above it.</summary>
         private Native.WinEventDelegate winEventCallback;
         private IntPtr winEventHook;
         private int lastRaiseAt;
+        private int raiseCheckTick;
+        /// <summary>Reused layered-window surface; recreated only when the bitmap size changes.</summary>
+        private IntPtr paintDc = IntPtr.Zero;
+        private IntPtr paintDib = IntPtr.Zero;
+        private IntPtr paintBits = IntPtr.Zero;
+        private int paintWidth;
+        private int paintHeight;
+        private int paintedX = int.MinValue;
+        private int paintedY = int.MinValue;
+        private int paintedWidth;
+        private int paintedHeight;
 
         public bool Wanted = true;
 
@@ -726,6 +772,12 @@ namespace WinSimpleSysBar
         private void KeepOnTopIfCovered()
         {
             if (!Visible || ownHandle == IntPtr.Zero) return;
+            // Walking the z-order costs up to 80 GetWindow calls, which is far too
+            // much at the hover-timer cadence. Only a shell-owned window (flyout,
+            // Start, menu) can legitimately climb above a topmost strip, so the
+            // walk runs then, plus once every ~2 s as a watchdog.
+            raiseCheckTick++;
+            if (!Taskbar.IsShellForeground() && raiseCheckTick % 13 != 0) return;
             if (!Taskbar.IsShellAbove(ownHandle)) return;
             int now = Environment.TickCount;
             if (unchecked(now - lastRaiseAt) < 16) return;
@@ -748,6 +800,14 @@ namespace WinSimpleSysBar
                 cp.ExStyle |= Native.WS_EX_LAYERED | Native.WS_EX_TRANSPARENT | Native.WS_EX_NOACTIVATE | Native.WS_EX_TOOLWINDOW;
                 return cp;
             }
+        }
+
+        /// <summary>Windows broadcasts WM_SETTINGCHANGE when the taskbar theme changes.</summary>
+        protected override void WndProc(ref Message message)
+        {
+            const int WM_SETTINGCHANGE = 0x001A;
+            if (message.Msg == WM_SETTINGCHANGE) themeDirty = true;
+            base.WndProc(ref message);
         }
 
         private static bool ReadLightTheme()
@@ -784,6 +844,7 @@ namespace WinSimpleSysBar
             if (font != null && chosen == fontPixels) return;
             if (font != null) font.Dispose();
             if (smallFont != null) smallFont.Dispose();
+            widthCache.Clear();
             fontPixels = chosen;
             font = new Font("Segoe UI", chosen, FontStyle.Regular, GraphicsUnit.Pixel);
             // Unit letters are set smaller so they do not compete with the numbers.
@@ -814,6 +875,7 @@ namespace WinSimpleSysBar
             Native.RECT taskbar;
             int boundaryLeft;
             int rawBarrier = Taskbar.RightBoundary(out taskbar, out boundaryLeft);
+            stripTop = taskbar.Top;
 
             // Opening the tray flyout re-lays out the notification area: its left
             // edge jumps by one icon slot and the strip would visibly hop. While
@@ -841,8 +903,11 @@ namespace WinSimpleSysBar
             }
             if (noBarrier || taskbarHidden || !Wanted || fullscreen)
             {
-                Log.Trace(string.Concat("hide barrier=", barrier, " shown=", !taskbarHidden,
-                    " wanted=", Wanted, " fullscreen=", fullscreen, " fg=", Log.ForegroundClass()));
+                if (Log.Enabled)
+                {
+                    Log.Trace(string.Concat("hide barrier=", barrier, " shown=", !taskbarHidden,
+                        " wanted=", Wanted, " fullscreen=", fullscreen, " fg=", Log.ForegroundClass()));
+                }
                 Hide();
                 lastSignature = null;
                 return;
@@ -851,9 +916,16 @@ namespace WinSimpleSysBar
             int taskbarHeight = taskbar.Bottom - taskbar.Top;
             UpdateFont(taskbarHeight);
 
-            // The taskbar follows the system theme; re-read it so a theme switch
-            // does not leave dark text on a dark bar.
-            bool lightTheme = ReadLightTheme();
+            // The taskbar follows the system theme. Reading the registry costs ~0.06 ms,
+            // which is real at one tick per two seconds, so it is cached and refreshed
+            // only when Windows broadcasts a settings change (plus a slow fallback).
+            if (themeDirty || ++themeRecheckTick >= 30)
+            {
+                cachedLightTheme = ReadLightTheme();
+                themeDirty = false;
+                themeRecheckTick = 0;
+            }
+            bool lightTheme = cachedLightTheme;
             Color labelColor = lightTheme ? Color.FromArgb(0x60, 0x60, 0x60) : Color.FromArgb(0x9C, 0x9C, 0x9C);
             Color valueColor = lightTheme ? Color.FromArgb(0x1A, 0x1A, 0x1A) : Color.FromArgb(0xF2, 0xF2, 0xF2);
             Color slashColor = lightTheme ? Color.FromArgb(0x8A, 0x8A, 0x8A) : Color.FromArgb(0x78, 0x78, 0x78);
@@ -954,6 +1026,7 @@ namespace WinSimpleSysBar
             if (!Visible || hitBox.Width <= 0)
             {
                 hoverArmedAt = 0;
+                SetPollInterval(PollSlowMs);
                 if (hovered)
                 {
                     hovered = false;
@@ -963,6 +1036,10 @@ namespace WinSimpleSysBar
             }
             Native.POINT point;
             if (!Native.GetCursorPos(out point)) return;
+            // 120 ms is only worth paying while the pointer is approaching the strip
+            // or a shell flyout could climb above it; otherwise 400 ms is plenty.
+            bool approaching = stripTop > 0 && point.Y >= stripTop - 120;
+            SetPollInterval(approaching || Taskbar.IsShellForeground() ? PollFastMs : PollSlowMs);
             bool inside = hitBox.Contains(point.X, point.Y);
             if (!inside)
             {
@@ -984,6 +1061,12 @@ namespace WinSimpleSysBar
             if (unchecked(now - hoverArmedAt) < HoverDwellMs) return;
             hovered = true;
             Refresh(true);
+        }
+
+        private void SetPollInterval(int milliseconds)
+        {
+            if (hoverTimer.Interval == milliseconds) return;
+            hoverTimer.Interval = milliseconds;
         }
 
         /// <summary>One temperature/load row: `CPU:35°C/30%`, with a quiet unit letter.</summary>
@@ -1091,12 +1174,26 @@ namespace WinSimpleSysBar
                 float total = 0;
                 foreach (Run run in row)
                 {
-                    Font runFont = includeSmall && run.Small ? smallFont : font;
-                    total += graphics.MeasureString(run.Text, runFont, new PointF(0, 0), format).Width;
+                    total += RunWidth(graphics, format, run);
                 }
                 widest = Math.Max(widest, (int)Math.Ceiling(total));
             }
             return widest;
+        }
+
+        /// <summary>
+        /// Cache a run's advance width. GDI+ text measurement is the most expensive
+        /// call in the paint path, and values repeat from tick to tick ("31%", "40°C").
+        /// </summary>
+        private float RunWidth(Graphics graphics, StringFormat format, Run run)
+        {
+            string key = (run.Small ? "s|" : "n|") + run.Text;
+            float cached;
+            if (widthCache.TryGetValue(key, out cached)) return cached;
+            float width = graphics.MeasureString(run.Text, run.Small ? smallFont : font, new PointF(0, 0), format).Width;
+            if (widthCache.Count > 512) widthCache.Clear();
+            widthCache[key] = width;
+            return width;
         }
 
         /// <summary>Draw one row of coloured runs starting at the given top-left.</summary>
@@ -1105,16 +1202,17 @@ namespace WinSimpleSysBar
             float x = left;
             float baseline = top + Ascent(font);
             float smallAscent = Ascent(smallFont);
-            foreach (Run run in runs)
+            using (SolidBrush brush = new SolidBrush(Color.White))
             {
-                Font runFont = run.Small ? smallFont : font;
-                float y = run.Small ? baseline - smallAscent : top;
-                float runWidth = graphics.MeasureString(run.Text, runFont, new PointF(0, 0), format).Width;
-                using (SolidBrush brush = new SolidBrush(run.Color))
+                foreach (Run run in runs)
                 {
+                    Font runFont = run.Small ? smallFont : font;
+                    float y = run.Small ? baseline - smallAscent : top;
+                    float runWidth = RunWidth(graphics, format, run);
+                    brush.Color = run.Color;
                     graphics.DrawString(run.Text, runFont, brush, new PointF(x, y), format);
+                    x += runWidth;
                 }
-                x += runWidth;
             }
         }
 
@@ -1141,50 +1239,97 @@ namespace WinSimpleSysBar
 
         private void PaintLayered(Bitmap bitmap, int x, int y)
         {
-            IntPtr screenDc = Native.GetDC(IntPtr.Zero);
-            IntPtr memoryDc = Native.CreateCompatibleDC(screenDc);
-            IntPtr hBitmap = IntPtr.Zero;
-            IntPtr oldObject = IntPtr.Zero;
+            int width = bitmap.Width;
+            int height = bitmap.Height;
             try
             {
-                int width = bitmap.Width;
-                int height = bitmap.Height;
-                Native.BITMAPINFO info = new Native.BITMAPINFO();
-                info.bmiHeader.biSize = (uint)Marshal.SizeOf(typeof(Native.BITMAPINFOHEADER));
-                info.bmiHeader.biWidth = width;
-                info.bmiHeader.biHeight = -height;   // top-down
-                info.bmiHeader.biPlanes = 1;
-                info.bmiHeader.biBitCount = 32;
-                info.bmiHeader.biCompression = Native.BI_RGB;
-                IntPtr bits;
-                hBitmap = Native.CreateDIBSection(memoryDc, ref info, Native.DIB_RGB_COLORS, out bits, IntPtr.Zero, 0);
-                if (hBitmap == IntPtr.Zero) return;
+                EnsurePaintSurface(width, height);
+                if (paintDib == IntPtr.Zero) return;
 
                 byte[] pixels = Premultiplied(bitmap);
-                Marshal.Copy(pixels, 0, bits, pixels.Length);
+                Marshal.Copy(pixels, 0, paintBits, pixels.Length);
 
-                oldObject = Native.SelectObject(memoryDc, hBitmap);
+                IntPtr screenDc = Native.GetDC(IntPtr.Zero);
+                try
+                {
+                    Native.SIZE size = new Native.SIZE(width, height);
+                    Native.POINT destination = new Native.POINT(x, y);
+                    Native.POINT source = new Native.POINT(0, 0);
+                    Native.BLENDFUNCTION blend = new Native.BLENDFUNCTION();
+                    blend.BlendOp = Native.AC_SRC_OVER;
+                    blend.SourceConstantAlpha = 255;
+                    blend.AlphaFormat = Native.AC_SRC_ALPHA;
 
-                Native.SIZE size = new Native.SIZE(width, height);
-                Native.POINT destination = new Native.POINT(x, y);
-                Native.POINT source = new Native.POINT(0, 0);
-                Native.BLENDFUNCTION blend = new Native.BLENDFUNCTION();
-                blend.BlendOp = Native.AC_SRC_OVER;
-                blend.SourceConstantAlpha = 255;
-                blend.AlphaFormat = Native.AC_SRC_ALPHA;
+                    // The window already sits at this spot: re-entering SetWindowPos
+                    // every repaint queues a window-manager operation for nothing.
+                    if (x != paintedX || y != paintedY || width != paintedWidth || height != paintedHeight)
+                    {
+                        Native.SetWindowPos(Handle, Native.HWND_TOPMOST, x, y, width, height,
+                            Native.SWP_NOACTIVATE | Native.SWP_SHOWWINDOW);
+                        paintedX = x;
+                        paintedY = y;
+                        paintedWidth = width;
+                        paintedHeight = height;
+                    }
+                    Native.UpdateLayeredWindow(Handle, screenDc, ref destination, ref size, paintDc, ref source, 0, ref blend, Native.ULW_ALPHA);
+                    if (!Visible) Show();
+                }
+                finally
+                {
+                    Native.ReleaseDC(IntPtr.Zero, screenDc);
+                }
+            }
+            catch
+            {
+                // A failed frame must not take the app down; the next tick retries.
+            }
+        }
 
-                Native.SetWindowPos(Handle, Native.HWND_TOPMOST, x, y, width, height,
-                    Native.SWP_NOACTIVATE | Native.SWP_SHOWWINDOW);
-                Native.UpdateLayeredWindow(Handle, screenDc, ref destination, ref size, memoryDc, ref source, 0, ref blend, Native.ULW_ALPHA);
-                if (!Visible) Show();
+        /// <summary>Reuse one memory DC + DIB section for every frame of a given size.</summary>
+        private void EnsurePaintSurface(int width, int height)
+        {
+            if (paintDib != IntPtr.Zero && paintWidth == width && paintHeight == height) return;
+            ReleasePaintSurface();
+
+            IntPtr screenDc = Native.GetDC(IntPtr.Zero);
+            try
+            {
+                paintDc = Native.CreateCompatibleDC(screenDc);
             }
             finally
             {
-                if (oldObject != IntPtr.Zero) Native.SelectObject(memoryDc, oldObject);
-                if (hBitmap != IntPtr.Zero) Native.DeleteObject(hBitmap);
-                Native.DeleteDC(memoryDc);
                 Native.ReleaseDC(IntPtr.Zero, screenDc);
             }
+            if (paintDc == IntPtr.Zero) return;
+
+            Native.BITMAPINFO info = new Native.BITMAPINFO();
+            info.bmiHeader.biSize = (uint)Marshal.SizeOf(typeof(Native.BITMAPINFOHEADER));
+            info.bmiHeader.biWidth = width;
+            info.bmiHeader.biHeight = -height;   // top-down
+            info.bmiHeader.biPlanes = 1;
+            info.bmiHeader.biBitCount = 32;
+            info.bmiHeader.biCompression = Native.BI_RGB;
+            IntPtr bits;
+            paintDib = Native.CreateDIBSection(paintDc, ref info, Native.DIB_RGB_COLORS, out bits, IntPtr.Zero, 0);
+            if (paintDib == IntPtr.Zero)
+            {
+                Native.DeleteDC(paintDc);
+                paintDc = IntPtr.Zero;
+                return;
+            }
+            Native.SelectObject(paintDc, paintDib);
+            paintBits = bits;
+            paintWidth = width;
+            paintHeight = height;
+        }
+
+        private void ReleasePaintSurface()
+        {
+            if (paintDib != IntPtr.Zero) { Native.DeleteObject(paintDib); paintDib = IntPtr.Zero; }
+            if (paintDc != IntPtr.Zero) { Native.DeleteDC(paintDc); paintDc = IntPtr.Zero; }
+            paintBits = IntPtr.Zero;
+            paintWidth = 0;
+            paintHeight = 0;
         }
 
         /// <summary>Layered windows need premultiplied BGRA; GDI+ hands back straight alpha.</summary>
@@ -1250,6 +1395,7 @@ namespace WinSimpleSysBar
                 }
                 if (font != null) font.Dispose();
                 if (smallFont != null) smallFont.Dispose();
+                ReleasePaintSurface();
             }
             base.Dispose(disposing);
         }
@@ -1270,6 +1416,10 @@ namespace WinSimpleSysBar
         private readonly ToolStripMenuItem autostartItem;
         private readonly ToolStripMenuItem[] intervalItems;
         private Icon icon;
+        /// <summary>Tooltip text throttling: the shell call is not free.</summary>
+        private string lastTooltip;
+        private int lastTooltipAt;
+        private int ticksSinceTrim;
 
         public TrayContext()
         {
@@ -1285,8 +1435,8 @@ namespace WinSimpleSysBar
 
             intervalItems = new ToolStripMenuItem[3];
             ToolStripMenuItem intervalMenu = new ToolStripMenuItem("刷新间隔");
-            int[] intervals = new int[] { 1000, 2000, 5000 };
-            string[] labels = new string[] { "1 秒", "2 秒", "5 秒" };
+            int[] intervals = new int[] { 2000, 5000, 10000 };
+            string[] labels = new string[] { "2 秒", "5 秒", "10 秒" };
             for (int i = 0; i < intervals.Length; i++)
             {
                 int value = intervals[i];
@@ -1331,7 +1481,26 @@ namespace WinSimpleSysBar
             {
                 metrics.Sample();
                 bar.Refresh(false);
-                tray.Text = BuildTooltip();
+
+                // NotifyIcon.Text pushes a shell message each time it is written, and
+                // the tooltip is only read on hover, so a few seconds of lag is free.
+                string tip = BuildTooltip();
+                int now = Environment.TickCount;
+                if (tip != lastTooltip && (lastTooltip == null || now - lastTooltipAt >= 5000))
+                {
+                    lastTooltip = tip;
+                    lastTooltipAt = now;
+                    tray.Text = tip;
+                }
+
+                // One trim after the runtime settles is enough: the working set then
+                // hovers around 10 MB, and re-trimming would only fault pages back in.
+                ticksSinceTrim++;
+                if (ticksSinceTrim == 10)
+                {
+                    try { Native.EmptyWorkingSet(Process.GetCurrentProcess().Handle); }
+                    catch { }
+                }
             }
             catch
             {
@@ -1366,7 +1535,7 @@ namespace WinSimpleSysBar
             timer.Interval = intervalMs;
             for (int i = 0; i < intervalItems.Length; i++)
             {
-                int[] intervals = new int[] { 1000, 2000, 5000 };
+                int[] intervals = new int[] { 2000, 5000, 10000 };
                 intervalItems[i].Checked = intervals[i] == intervalMs;
             }
             settings.Save();
